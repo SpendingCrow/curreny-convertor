@@ -56,15 +56,18 @@ class NewsInsightOut(BaseModel):
             "Move against USD over the requested window, 2 decimals. Measured "
             "by us from `currency_rates` and recomputed on every request, so it "
             "is never stale even when the summary text is older. Positive means "
-            "the asset got stronger. Null for USD (the base) or when we lack "
-            "reliable data — show no percentage rather than a zero."
+            "the asset got stronger. USD measures 0.00 against itself. Null "
+            "when we lack reliable data — show no percentage rather than a "
+            "zero that would read as a flat week."
         ),
     )
     trend: str = Field(
         ...,
         description=(
-            "stronger, weaker, flat, or unknown — our own slope fit over the "
-            "window's rates, not the model's opinion. `base` for USD."
+            "stronger, weaker, flat, or unknown — classified by us from the "
+            "measured change and our own slope fit over the window's rates, "
+            "not the model's opinion. USD reads flat, like any asset that did "
+            "not move."
         ),
     )
 

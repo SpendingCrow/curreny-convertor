@@ -33,7 +33,7 @@ from .schema import (
     NewsResponse,
     NewsSourceOut,
 )
-from .trend import compute_trend
+from .trend import compute_trend, compute_trends
 
 logger = logging.getLogger(__name__)
 
@@ -108,12 +108,9 @@ async def generate_and_store(
             )
         return existing, False
 
-    # with_comparisons only does anything for USD, which has no percentage
-    # of its own and is written against the measured moves of a few other
-    # assets instead. Reads never ask for them.
-    result = await compute_trend(
-        db, code, window_start, window_end, with_comparisons=True
-    )
+    # USD included: it measures 0.00% against itself, and the prompt is what
+    # tells the model to disregard that figure for the dollar card.
+    result = await compute_trend(db, code, window_start, window_end)
 
     # No usable rate data means we have nothing truthful to ask about.
     if result.trend == Trend.UNKNOWN:
@@ -253,12 +250,19 @@ async def _latest_insights(
     return {row.currency_code: row for row in rows}
 
 
-async def _to_out(
-    db: AsyncSession, insight: CurrencyInsight, days: int
+def _to_out(
+    insight: CurrencyInsight,
+    days: int,
+    window_start: datetime,
+    window_end: datetime,
+    result,
 ) -> NewsInsightOut:
-    """Join a stored insight to a freshly measured move over `days`."""
-    window_start, window_end = _window(days)
-    result = await compute_trend(db, insight.currency_code, window_start, window_end)
+    """Join a stored insight to a freshly measured move over `days`.
+
+    The measurement is passed in rather than fetched here: one
+    `compute_trends()` call covers the whole feed, so rendering a card costs no
+    query of its own.
+    """
     name, asset_type = get_meta(insight.currency_code)
 
     return NewsInsightOut(
@@ -365,14 +369,18 @@ async def get_news(
                     "job may not have run."
                 ),
             )
-        items = [await _to_out(db, insight, days)]
+        codes = [code]
+        stored = {code: insight}
     else:
-        insights = await _latest_insights(db)
-        items = [
-            await _to_out(db, insights[code], days)
-            for code in ALL_SUBJECTS
-            if code in insights
-        ]
+        stored = await _latest_insights(db)
+        codes = [c for c in ALL_SUBJECTS if c in stored]
+
+    window_start, window_end = _window(days)
+    # One query for every card on the page.
+    trends = await compute_trends(db, codes, window_start, window_end)
+    items = [
+        _to_out(stored[c], days, window_start, window_end, trends[c]) for c in codes
+    ]
 
     response = NewsResponse(
         days=days, generated_at=_now(), count=len(items), items=items

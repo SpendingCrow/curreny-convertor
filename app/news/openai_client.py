@@ -25,7 +25,7 @@ from datetime import datetime, timedelta, timezone
 from app.core.config import env_var
 
 from .constants import DEFAULT_CATEGORY, Category, Sentiment
-from .prompts import SYSTEM_PROMPT, build_user_prompt
+from .prompts import build_system_prompt, build_user_prompt
 
 logger = logging.getLogger(__name__)
 
@@ -283,11 +283,13 @@ def _validate_payload(payload: dict, result, window_start, window_end) -> Insigh
     )
 
 
-async def _call_openai(client, user_prompt: str, tool_type: str) -> str:
+async def _call_openai(
+    client, system_prompt: str, user_prompt: str, tool_type: str
+) -> str:
     """One Responses API call with web search and a strict JSON schema."""
     response = await client.responses.create(
         model=env_var.OPENAI_MODEL,
-        instructions=SYSTEM_PROMPT,
+        instructions=system_prompt,
         input=user_prompt,
         tools=[{"type": tool_type}],
         text={
@@ -309,6 +311,9 @@ async def generate_insight(result, days: int) -> InsightDraft:
     fails, so the caller can skip this currency without losing the others.
     """
     client = _client()
+    # Both halves name the performance window, so both are built from the
+    # same `days` the measurement used.
+    system_prompt = build_system_prompt(days)
     user_prompt = build_user_prompt(result, days)
 
     # The tool was named `web_search_preview` before it was promoted; try the
@@ -319,7 +324,7 @@ async def generate_insight(result, days: int) -> InsightDraft:
     for attempt in range(MAX_ATTEMPTS):
         tool_type = tool_types[min(attempt, len(tool_types) - 1)]
         try:
-            raw = await _call_openai(client, user_prompt, tool_type)
+            raw = await _call_openai(client, system_prompt, user_prompt, tool_type)
             payload = json.loads(raw)
             draft = _validate_payload(
                 payload, result, result.window_start, result.window_end

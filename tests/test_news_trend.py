@@ -86,7 +86,7 @@ async def test_an_unchanged_rate_is_flat(db):
 @pytest.mark.asyncio
 async def test_usd_is_the_base_and_has_no_percentage(db):
     result = await compute_trend(db, "USD", WINDOW_START, NOW)
-    assert result.trend == "base"
+    assert result.trend == "flat"
     assert result.change_percent is None
     assert result.notes  # says why, rather than silently returning zero
 

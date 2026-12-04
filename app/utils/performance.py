@@ -33,9 +33,6 @@ class Trend:
     WEAKER = "weaker"
     FLAT = "flat"
     UNKNOWN = "unknown"
-    # USD against USD: there is no move to measure, which is not the same thing
-    # as a flat week.
-    BASE = "base"
 
 
 def is_valid_rate(value) -> bool:
