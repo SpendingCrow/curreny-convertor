@@ -53,7 +53,7 @@ jobs:
             # can be rotated without rewriting the whole ENV blob. Strip any stale
             # copy out of the base file first: that way each key appears exactly
             # once and we never depend on which duplicate the parser prefers.
-            grep -vE '^(OPENAI_API_KEY|OPENAI_MODEL|CRON_KEY|NEWS_WINDOW_DAYS|NEWS_INSIGHT_INTERVAL|NEWS_OPENAI_TIMEOUT)=' .env.base > .env || true
+            grep -vE '^(OPENAI_API_KEY|OPENAI_MODEL|CRON_KEY|NEWS_WINDOW_DAYS|NEWS_INSIGHT_INTERVAL|NEWS_INSIGHT_WEEKDAY|NEWS_INSIGHT_HOUR_UTC|NEWS_OPENAI_TIMEOUT)=' .env.base > .env || true
             rm -f .env.base
 
             # Append only the secrets that are actually set. An empty value here
@@ -72,7 +72,9 @@ jobs:
             append_if_set OPENAI_MODEL          '${{ secrets.OPENAI_MODEL }}'
             append_if_set CRON_KEY              '${{ secrets.CRON_KEY }}'
             append_if_set NEWS_WINDOW_DAYS      '${{ secrets.NEWS_WINDOW_DAYS }}'
-            append_if_set NEWS_INSIGHT_INTERVAL '${{ secrets.NEWS_INSIGHT_INTERVAL }}'
+            append_if_set NEWS_INSIGHT_INTERVAL  '${{ secrets.NEWS_INSIGHT_INTERVAL }}'
+            append_if_set NEWS_INSIGHT_WEEKDAY   '${{ secrets.NEWS_INSIGHT_WEEKDAY }}'
+            append_if_set NEWS_INSIGHT_HOUR_UTC  '${{ secrets.NEWS_INSIGHT_HOUR_UTC }}'
             append_if_set NEWS_OPENAI_TIMEOUT   '${{ secrets.NEWS_OPENAI_TIMEOUT }}'
 
             # Names only — never the values.

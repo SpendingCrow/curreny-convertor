@@ -90,13 +90,30 @@ ASSETS: tuple[Asset, ...] = (
     Asset("XAG", "Silver", AssetType.METAL, unit="troy ounce"),
 )
 
+# The assets the USD card is described against. USD has no percentage of its
+# own, so the only honest way to say how the dollar did is to hand the prompt
+# what we measured for a few major assets over the same window: two majors, the
+# yen, and gold as a non-currency store of value. A deliberately small, fixed
+# set — the prompt is forbidden from averaging them into an index, and a long
+# list would invite exactly that.
+#
+# Each code must be in ASSETS above. Removing one from ASSETS does not break
+# generation: the comparison is reported to the model as unavailable and the
+# card discloses the gap rather than guessing.
+USD_COMPARISONS: tuple[str, ...] = ("EUR", "XAU", "GBP", "JPY")
+
 # USD is handled apart from the rest: it gets a commentary card with no
-# percentage, so it is compared against a basket rather than against itself.
+# percentage, so it is described against the comparisons above rather than
+# against itself. Not a dollar index — we measure these four and nothing else,
+# and the prompt must not present them as one overall dollar figure.
 USD_ASSET = Asset(
     BASE_CURRENCY,
     "US Dollar",
     AssetType.FIAT,
-    benchmark="the US Dollar Index (DXY)",
+    benchmark=(
+        "the measured " + ", ".join(USD_COMPARISONS) + " changes supplied in "
+        "the prompt"
+    ),
 )
 
 
@@ -107,7 +124,7 @@ USD_ASSET = Asset(
 # Codes that get a measured percentage.
 TRACKED_CURRENCIES: tuple[str, ...] = tuple(a.code for a in ASSETS)
 
-# Everything the daily job generates an article for: the tracked set plus USD.
+# Everything the generation job writes an article for: the tracked set plus USD.
 ALL_SUBJECTS: tuple[str, ...] = TRACKED_CURRENCIES + (BASE_CURRENCY,)
 
 _BY_CODE: dict[str, Asset] = {a.code: a for a in ASSETS}

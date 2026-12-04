@@ -36,7 +36,7 @@ from .service import (
     GROUP_BY_CATEGORY,
     generate_and_store,
     get_news,
-    run_daily_generation,
+    run_generation_pass,
 )
 
 logger = logging.getLogger(__name__)
@@ -95,7 +95,7 @@ _SUPPORTED = ", ".join(ALL_SUBJECTS)
         "| `change_percent`, `trend`, `start_rate`, `end_rate` | **our own "
         "`currency_rates` table** | recomputed on **every** request |\n"
         "| `title`, `short_summary`, `long_summary`, `sources` | news articles, "
-        "written once by the daily job | as of `created_at` |\n\n"
+        "written once by the weekly job | as of `created_at` |\n\n"
         "No exchange rate is ever fetched from a third party at read time, and "
         "the language model is never asked for a price — it is given our "
         "measured figures as ground truth and forbidden from stating any "
@@ -162,7 +162,7 @@ async def _run_batch_in_background(days: int) -> None:
     """Full generation run on its own session, detached from the request."""
     try:
         async with async_session() as db:
-            summary = await run_daily_generation(db, days=days)
+            summary = await run_generation_pass(db, days=days)
         logger.info("✅ Cron-triggered news generation finished: %s", summary)
     except Exception as exc:
         logger.error("❌ Cron-triggered news generation failed: %s", exc)
@@ -178,7 +178,7 @@ async def _run_batch_in_background(days: int) -> None:
         "authenticates with `X-Cron-Key`, not `X-API-Key`**, so the key your "
         "frontend ships cannot spend money here. Disabled with a 503 if "
         "`CRON_KEY` is not configured on the server.\n\n"
-        "- **No `currency_code`** — the daily batch for all currencies. Runs in "
+        "- **No `currency_code`** — the full batch for all currencies. Runs in "
         "the background and returns `202 accepted` immediately, because a full "
         "pass takes many minutes and would otherwise time out. Watch the logs "
         "for the outcome.\n"
@@ -187,7 +187,8 @@ async def _run_batch_in_background(days: int) -> None:
         "OpenAI call with web search.\n\n"
         "Already-generated cards for today are skipped unless a single "
         "`currency_code` is given, which always forces a fresh call. Point "
-        "your scheduler at the no-argument form once a day.\n\n"
+        "your scheduler at the no-argument form once a week — each card describes "
+        "a 7-day window, so a daily run just re-explains the same week.\n\n"
         "### What this does, step by step\n\n"
         "1. Reads the last `days` of rates for the asset **from our own "
         "`currency_rates` table**. No third-party rate API is called here or "
@@ -195,8 +196,10 @@ async def _run_batch_in_background(days: int) -> None:
         "2. Fits a slope across those rates to classify the move as "
         "`stronger`, `weaker` or `flat`, so one spike cannot look like a "
         "trend. Everything is measured against USD.\n"
-        "3. Picks the prompt matching that direction and injects **our** "
-        "measured figures into it as ground truth. The model is explicitly "
+        "3. Injects **our** measured figures into the prompt as ground truth — "
+        "for the USD card, the measured moves of EUR, XAU, GBP and JPY over "
+        "the same window, since USD has no percentage of its own. The model "
+        "is explicitly "
         "forbidden from stating any price or percentage we did not give it, so "
         "it never supplies rate data.\n"
         "4. Calls OpenAI with web search, which must find real articles "
@@ -210,8 +213,9 @@ async def _run_batch_in_background(days: int) -> None:
         "here: `GET /news-history` recomputes it from the rate table on every "
         "read.\n\n"
         "Skipping this endpoint entirely is safe — the app also runs the same "
-        "job in-process once a day. Set `NEWS_INSIGHT_INTERVAL=0` to turn that "
-        "off when an external scheduler owns generation."
+        "job in-process once a week (Monday 06:00 UTC by default). Set "
+        "`NEWS_INSIGHT_WEEKDAY=-1` to turn that off when an external "
+        "scheduler owns generation."
     ),
     responses={
         200: {"model": NewsRefreshResponse, "description": "Single currency regenerated"},
@@ -241,7 +245,7 @@ async def refresh_news(
         example="EUR",
         description=(
             "Regenerate only **one** asset, synchronously — for example `EUR`. "
-            "Omit to run the full daily batch in the background."
+            "Omit to run the full batch for every asset in the background."
         ),
     ),
     days: int = _DAYS,

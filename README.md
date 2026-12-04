@@ -153,10 +153,18 @@ curl "http://localhost:8000/api/currencies"
 
 ### Currency News History
 
-Explains *why* each tracked asset moved against the US dollar. A daily background
-job measures the move from our own `currency_rates` table, asks OpenAI (with web
-search enabled) for the reason, validates the articles it cites, and stores the
-result. The endpoints only read the database, so no request ever waits on OpenAI.
+Explains *why* each tracked asset moved against the US dollar. A weekly
+background job measures the move from our own `currency_rates` table, asks OpenAI
+(with web search enabled) for the reason, validates the articles it cites, and
+stores the result. The endpoints only read the database, so no request ever waits
+on OpenAI.
+
+It runs **once a week**, on Monday at 06:00 UTC by default, because every card
+describes a 7-day window — a daily pass paid for ~13 OpenAI calls to re-explain
+the same week. Change the slot with `NEWS_INSIGHT_WEEKDAY` (0 = Monday … 6 =
+Sunday; `4` for Friday) and `NEWS_INSIGHT_HOUR_UTC`. If the service is down when
+the slot passes, the next start generates the missed week rather than waiting
+another seven days.
 
 **Coverage — phase one, 12 assets plus USD, all against USD:**
 
@@ -166,14 +174,16 @@ result. The endpoints only read the database, so no request ever waits on OpenAI
 | Crypto (3) | BTC, ETH, BNB | USD per 1 coin |
 | Metals (2) | XAU (gold), XAG (silver) | USD per troy ounce |
 
-USD also gets a daily commentary card, but no percentage — it is the base
-currency, so USD against USD is always zero. Its card is written against the
-US Dollar Index (DXY) or major pairs instead.
+USD also gets a commentary card, but no percentage — it is the base currency,
+so USD against USD is always zero. Instead, the prompt is handed **our own**
+measured 7-day moves for EUR, XAU, GBP and JPY over the same window, and the
+card is written against those four. It is deliberately not a dollar index: the
+model may not average them or present them as one overall dollar figure.
 
 The set is declared in one place, `ASSETS` in `app/news/constants.py`. Adding an
 asset is a single line there — the tracked list, the supported-code check, the
-feed order and the daily job all derive from it — provided the code already has
-a column on `currency_rates`.
+feed order and the generation job all derive from it — provided the code already
+has a column on `currency_rates`.
 
 **Two endpoints**, split by what they cost.
 
@@ -214,11 +224,11 @@ endpoint returns `503` and is unreachable; it never falls open.
 
 | Query | Behaviour |
 |---|---|
-| no `currency_code` | full daily batch, runs in the background, returns `202` immediately |
+| no `currency_code` | full batch for every asset, runs in the background, returns `202` immediately |
 | `currency_code=EUR` | regenerates that one card synchronously, returns `200` |
 
 ```bash
-# Point your scheduler at this once a day
+# Point your scheduler at this once a week
 curl -X POST -H "X-Cron-Key: $CRON_KEY" "http://localhost:8000/news-history/refresh"
 ```
 
@@ -226,10 +236,10 @@ The batch form returns `202` rather than waiting, because a full pass is ~20
 OpenAI calls and would outlive any sensible HTTP timeout. Check the server logs
 for the outcome.
 
-> By default the app also runs this generation in-process once a day. If you
-> drive it from an external scheduler instead, set `NEWS_INSIGHT_INTERVAL=0` to
-> turn the in-process job off. Running both is safe — already-generated cards
-> are skipped — but pointless.
+> By default the app also runs this generation in-process once a week, on
+> Monday at 06:00 UTC. If you drive it from an external scheduler instead, set
+> `NEWS_INSIGHT_WEEKDAY=-1` to turn the in-process job off. Running both is safe
+> — already-generated cards are skipped — but pointless.
 
 **Reading `change_percent`:**
 
@@ -365,7 +375,9 @@ DO_SPACES_CDN_URL=https://your-region.digitaloceanspaces.com/your_bucket_name
 OPENAI_API_KEY=sk-your_openai_key          # required for /news-history
 OPENAI_MODEL=gpt-5-nano                    # must support web search
 NEWS_WINDOW_DAYS=7                         # days each insight measures
-NEWS_INSIGHT_INTERVAL=86400                # seconds between in-process runs; 0 = off
+NEWS_INSIGHT_WEEKDAY=0                     # weekly slot: 0=Mon ... 6=Sun, -1 = job off
+NEWS_INSIGHT_HOUR_UTC=6                    # hour of that day, UTC
+NEWS_INSIGHT_INTERVAL=86400                # legacy; only 0 still means "job off"
 NEWS_OPENAI_TIMEOUT=180                    # seconds per OpenAI call (calls take 60-120s)
 
 # Job Intervals (in minutes)

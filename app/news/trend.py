@@ -22,7 +22,13 @@ from app.utils.performance import (
     to_strength,
 )
 
-from .constants import BASE_CURRENCY, AssetType, Sentiment, get_meta
+from .constants import (
+    BASE_CURRENCY,
+    USD_COMPARISONS,
+    AssetType,
+    Sentiment,
+    get_meta,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +59,12 @@ class TrendResult:
     slope: float | None = None
     points_used: int = 0
     notes: list[str] = field(default_factory=list)
+
+    # Only the USD card fills this: code -> the same measurement for the assets
+    # the dollar is described against (see USD_COMPARISONS). Empty for every
+    # other asset, and a None value means we could not measure that one, which
+    # the prompt reports as unavailable instead of papering over.
+    comparisons: dict[str, float | None] = field(default_factory=dict)
 
     @property
     def is_base(self) -> bool:
@@ -122,13 +134,50 @@ async def _fetch_series(
     return points, baseline
 
 
+async def compute_usd_comparisons(
+    db: AsyncSession,
+    window_start: datetime,
+    window_end: datetime,
+) -> dict[str, float | None]:
+    """Measured moves for the assets the USD card is described against.
+
+    USD against USD is always zero, so the dollar card has no percentage of its
+    own. Rather than let the model pick its own yardstick (or invent an index
+    level), we measure a fixed handful of majors over the *same* window and
+    hand those over as the only figures it may use.
+
+    A code we cannot measure maps to None. The prompt then reports it as
+    unavailable, which is the honest answer; a missing comparison is never
+    filled in from somewhere else.
+    """
+    comparisons: dict[str, float | None] = {}
+    for code in USD_COMPARISONS:
+        try:
+            result = await compute_trend(db, code, window_start, window_end)
+        except ValueError as exc:
+            # The asset left ASSETS, or has no rate column. Not fatal: the USD
+            # card is still worth writing with the comparisons we do have.
+            logger.warning("USD card: cannot measure %s: %s", code, exc)
+            comparisons[code] = None
+            continue
+        comparisons[code] = result.change_percent
+    return comparisons
+
+
 async def compute_trend(
     db: AsyncSession,
     code: str,
     window_start: datetime,
     window_end: datetime,
+    with_comparisons: bool = False,
 ) -> TrendResult:
-    """Measure one asset's move against USD over the window."""
+    """Measure one asset's move against USD over the window.
+
+    `with_comparisons` only affects USD, and only generation passes it: it adds
+    one measurement per entry in USD_COMPARISONS, which the dollar prompt needs
+    and the read path does not. Reads leave it off so `GET /news-history` stays
+    one query per card.
+    """
     code = (code or "").upper()
     meta = get_meta(code)
     if meta is None:
@@ -147,6 +196,10 @@ async def compute_trend(
     if code == BASE_CURRENCY:
         result.trend = Trend.BASE
         result.notes.append("USD is the base currency; no percentage is calculated.")
+        if with_comparisons:
+            result.comparisons = await compute_usd_comparisons(
+                db, window_start, window_end
+            )
         return result
 
     if code not in RATE_COLUMNS:

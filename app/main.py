@@ -9,10 +9,11 @@ from app.utils.logging_config import LOGGING_CONFIG
 from app.currency.routes import router as currency_router
 from app.history.routes import router as history_router
 from app.news.routes import router as news_router
-from app.news.service import run_daily_generation
+from app.news.service import latest_insight_date, run_generation_pass
 from app.core.config import env_var
 from app.services.slack_service import send_slack_alert
 from app.utils.rate_limit import RateLimitMiddleware
+from app.utils.schedule import next_run_at, previous_run_at, seconds_until, weekday_name
 from sqlalchemy import select
 # Load the logging config
 logging.config.dictConfig(LOGGING_CONFIG)
@@ -92,36 +93,81 @@ async def start_background_tasks():
             await asyncio.sleep(3600)  # Check every hour
 
     async def periodic_news_insights():
-        """Fourth background task - generate currency news insights once a day.
+        """Fourth background task - generate currency news insights weekly.
+
+        Weekly rather than daily: every card describes a NEWS_WINDOW_DAYS
+        window, so a daily pass spent ~13 OpenAI calls re-explaining the same
+        week. The slot is a fixed weekday and hour in UTC (NEWS_INSIGHT_WEEKDAY,
+        NEWS_INSIGHT_HOUR_UTC) rather than a sleep interval, because an interval
+        loop restarts its clock on every deploy and would soon drift onto an
+        arbitrary day.
 
         Each currency is independent: one failure is logged and the rest carry
-        on. Already-generated currencies are skipped, so a restart costs nothing.
+        on. Already-generated currencies are skipped, so a restart costs
+        nothing.
 
-        Set NEWS_INSIGHT_INTERVAL=0 to turn this off and drive generation purely
+        Set NEWS_INSIGHT_WEEKDAY=-1 to turn this off and drive generation purely
         from an external scheduler hitting POST /news-history/refresh.
+        NEWS_INSIGHT_INTERVAL=0 is still honoured for the same purpose, so a
+        deployment that already disabled the job stays disabled.
         """
-        if env_var.NEWS_INSIGHT_INTERVAL <= 0:
+        weekday = env_var.NEWS_INSIGHT_WEEKDAY
+        hour = env_var.NEWS_INSIGHT_HOUR_UTC
+
+        if weekday < 0 or env_var.NEWS_INSIGHT_INTERVAL == 0:
             logger.info(
-                "⏭️  NEWS_INSIGHT_INTERVAL=0 — in-process news generation "
-                "disabled; expecting an external cron to call "
-                "POST /news-history/refresh"
+                "⏭️  In-process news generation disabled "
+                "(NEWS_INSIGHT_WEEKDAY=%s, NEWS_INSIGHT_INTERVAL=%s); "
+                "expecting an external cron to call POST /news-history/refresh",
+                weekday, env_var.NEWS_INSIGHT_INTERVAL,
             )
             return
 
-        await asyncio.sleep(120)  # Initial delay — let the rate tasks settle first
-        while True:
+        async def run_pass(reason: str) -> None:
+            """One full pass over every subject, never raising into the loop."""
             try:
                 if not env_var.OPENAI_API_KEY:
                     logger.warning(
                         "⏭️  OPENAI_API_KEY not set — skipping news insight generation"
                     )
-                else:
-                    async with async_session() as db:
-                        summary = await run_daily_generation(db)
-                    logger.info(f"✅ News insights generated: {summary}")
+                    return
+                async with async_session() as db:
+                    summary = await run_generation_pass(db)
+                logger.info(f"✅ News insights generated ({reason}): {summary}")
             except Exception as e:
-                logger.error(f"❌ News insight generation failed: {e}")
-            await asyncio.sleep(env_var.NEWS_INSIGHT_INTERVAL)
+                logger.error(f"❌ News insight generation failed ({reason}): {e}")
+
+        await asyncio.sleep(120)  # Initial delay — let the rate tasks settle first
+
+        # Catch up on a slot we were down for. Without this, a deploy an hour
+        # after the weekly slot would leave the feed as it was for another full
+        # week — and on a brand new database, with no cards at all.
+        try:
+            async with async_session() as db:
+                last_generated = await latest_insight_date(db)
+            due_since = previous_run_at(datetime.now(timezone.utc), weekday, hour)
+            if last_generated is None or last_generated < due_since.date():
+                logger.info(
+                    "🗓️  Last news insight is from %s, but the %s %02d:00 UTC slot "
+                    "passed on %s — catching up now",
+                    last_generated or "never", weekday_name(weekday), hour,
+                    due_since.date(),
+                )
+                await run_pass("catch-up")
+        except Exception as e:
+            logger.error(f"❌ News insight catch-up check failed: {e}")
+
+        while True:
+            now = datetime.now(timezone.utc)
+            slot = next_run_at(now, weekday, hour)
+            delay = seconds_until(slot, now)
+            logger.info(
+                "🗓️  Next news generation: %s (%s, in %.1f hours)",
+                slot.strftime("%Y-%m-%d %H:%M UTC"), weekday_name(weekday),
+                delay / 3600,
+            )
+            await asyncio.sleep(delay)
+            await run_pass("weekly")
 
     # Start the background tasks
     asyncio.create_task(periodic_s3_upload())

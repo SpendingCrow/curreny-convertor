@@ -40,9 +40,23 @@ class GeneralConfig(BaseModel):
     # OpenAI — powers the currency news insights
     OPENAI_API_KEY: str | None = None
     OPENAI_MODEL: str = Field(default="gpt-5-nano")
-    # Seconds between in-process news generation runs (default: once a day).
-    # Set to 0 to disable the in-process job and drive generation purely from an
-    # external cron hitting POST /news-history/refresh.
+    # When the in-process news job runs. Weekly, not daily: every card
+    # describes a NEWS_WINDOW_DAYS window, so a daily pass paid for ~13 OpenAI
+    # calls to re-explain the same week.
+    #
+    # The slot is a weekday and an hour in UTC rather than an interval, because
+    # an interval loop restarts its clock on every deploy and would soon fire
+    # on an arbitrary day. 0 = Monday … 6 = Sunday; -1 disables the in-process
+    # job and leaves generation to an external cron hitting
+    # POST /news-history/refresh.
+    NEWS_INSIGHT_WEEKDAY: int = Field(default=0, ge=-1, le=6)
+    # Hour of that day, UTC. 06:00 UTC puts the fresh card in place before the
+    # European morning, after the Asian session has closed its week.
+    NEWS_INSIGHT_HOUR_UTC: int = Field(default=6, ge=0, le=23)
+    # Legacy: the job used to sleep this many seconds between runs, and the
+    # schedule above replaced it. Still read as an off switch, so a deployment
+    # that set it to 0 to hand generation to an external cron stays off after
+    # this change instead of quietly starting to spend again.
     NEWS_INSIGHT_INTERVAL: int = Field(default=86400)
     # How many days back each insight looks when measuring the move
     NEWS_WINDOW_DAYS: int = Field(default=7)

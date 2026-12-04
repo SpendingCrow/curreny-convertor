@@ -68,7 +68,7 @@ class CurrencyInsight(Base):
     )
 
     __table_args__ = (
-        # One insight per currency per day — makes the daily job safe to re-run.
+        # One insight per currency per day — makes a repeated generation run safe.
         UniqueConstraint("currency_code", "insight_date", name="uq_insight_currency_date"),
         Index("ix_insight_category_date", "category", "insight_date"),
     )

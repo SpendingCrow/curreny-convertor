@@ -1,17 +1,17 @@
 """Generates, stores and serves the currency news insights.
 
 Split of responsibility:
-  - The *text* (title, summaries, sources) is generated once a day by the
+  - The *text* (title, summaries, sources) is generated once a week by the
     background job and stored, so no user request ever waits on OpenAI.
   - The *numbers* are recomputed from `currency_rates` on every read, so a card
     always shows the latest measured move rather than a stale snapshot.
 """
 
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import env_var
@@ -108,7 +108,12 @@ async def generate_and_store(
             )
         return existing, False
 
-    result = await compute_trend(db, code, window_start, window_end)
+    # with_comparisons only does anything for USD, which has no percentage
+    # of its own and is written against the measured moves of a few other
+    # assets instead. Reads never ask for them.
+    result = await compute_trend(
+        db, code, window_start, window_end, with_comparisons=True
+    )
 
     # No usable rate data means we have nothing truthful to ask about.
     if result.trend == Trend.UNKNOWN:
@@ -119,7 +124,7 @@ async def generate_and_store(
     draft = await generate_insight(result, days)
 
     # Re-read before writing. The call above takes a minute or more, and the
-    # daily job may have stored this very card while we waited — the row we
+    # weekly job may have stored this very card while we waited — the row we
     # checked at the top is not evidence of anything by now. Without this the
     # INSERT collides with uq_insight_currency_date and the caller gets a 500
     # after the call has already been paid for.
@@ -184,10 +189,12 @@ async def generate_and_store(
     return insight, True
 
 
-async def run_daily_generation(db: AsyncSession, days: int | None = None) -> dict:
+async def run_generation_pass(db: AsyncSession, days: int | None = None) -> dict:
     """Generate an insight for every asset in ALL_SUBJECTS, USD included.
 
-    One failure never stops the rest — each subject is independent.
+    One failure never stops the rest — each subject is independent. Called
+    weekly by the background job and on demand by POST /news-history/refresh,
+    so the name says what it does rather than how often it happens.
     """
     days = days or env_var.NEWS_WINDOW_DAYS
     created, skipped, failed = 0, 0, []
@@ -207,6 +214,18 @@ async def run_daily_generation(db: AsyncSession, days: int | None = None) -> dic
     summary = {"created": created, "skipped": skipped, "failed": failed, "days": days}
     logger.info("News generation run finished: %s", summary)
     return summary
+
+
+async def latest_insight_date(db: AsyncSession) -> date | None:
+    """The newest `insight_date` stored, or None if nothing has been generated.
+
+    The weekly job uses this to tell a cold start from a missed run: a fixed
+    slot means a deploy an hour after it would otherwise leave the feed
+    untouched for another week.
+    """
+    return (
+        await db.execute(select(func.max(CurrencyInsight.insight_date)))
+    ).scalar_one()
 
 
 # --------------------------------------------------------------------------
