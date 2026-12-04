@@ -1,5 +1,22 @@
 -- currency_change() — the news trend measurement.
 --
+-- currency_change version: 2
+--
+-- BUMP THAT NUMBER whenever the SQL below changes. It is the only thing that
+-- makes a deploy update an existing database: the number is stored in the
+-- function's COMMENT, `app/news/sql_function.py` compares the two on startup,
+-- and it reapplies this file when they differ. An edit without a bump ships
+-- nothing. Alembic cannot do this job on its own — it records that a revision
+-- ran, not what the database ended up containing, so a migration that already
+-- ran will never reapply a changed function.
+--
+--   1 — original: ten result columns. The stronger/weaker/flat label, a
+--       points_used count and a used_fallback flag were all computed in SQL.
+--   2 — current: seven columns. Labelling moved to performance.classify() in
+--       Python, where the Trend constants live and `unknown` can be expressed;
+--       points_used and used_fallback dropped as unused. USD is measured like
+--       any other asset instead of being filtered out by the caller.
+--
 -- Deployed two ways, from one source: this file for a manual apply, and the
 -- f5a6b7c8d9e0 Alembic migration, which carries a byte-identical copy that
 -- tests/test_news_trend_sql.py keeps in step. Edit this file and the test will
@@ -7,9 +24,18 @@
 --
 --   psql "$DATABASE_URL" -f sql_fucntion/currency_change.sql
 --
--- Re-running it is safe: the index is IF NOT EXISTS and the function is
--- CREATE OR REPLACE, so it is the same statement on a fresh database and on a
--- redeploy.
+-- Re-running it is safe, and it updates a database that already has an older
+-- version of the function. The DROP below is why: CREATE OR REPLACE cannot
+-- change a function's return type, so once the result columns change Postgres
+-- refuses it outright --
+--
+--   ERROR: cannot change return type of existing function
+--   DETAIL: Row type defined by OUT parameters is different.
+--
+-- and the deploy fails instead of updating. Dropping first makes this file
+-- work whatever shape of currency_change() is already installed. Apply it in
+-- one transaction (`psql --single-transaction -f`) so readers never catch the
+-- moment between the DROP and the CREATE; Alembic already wraps it in one.
 --
 -- One call returns one row per asset — start rate, end rate, percent change
 -- and the slope of the window — so the feed needs a single query instead of
@@ -76,7 +102,11 @@ CREATE INDEX IF NOT EXISTS ix_currency_rates_created_at
     ON currency_rates (created_at DESC);
 
 
-CREATE OR REPLACE FUNCTION currency_change(
+-- Not CASCADE: if anything ever does come to depend on this function, the
+-- error is the useful outcome, not a silently dropped dependant.
+DROP FUNCTION IF EXISTS currency_change(text[], timestamptz, timestamptz);
+
+CREATE FUNCTION currency_change(
     p_codes        text[],
     p_window_start timestamptz,
     p_window_end   timestamptz
@@ -189,7 +219,9 @@ $$;
 
 
 COMMENT ON FUNCTION currency_change(text[], timestamptz, timestamptz) IS
-'One row per asset: its move against USD over the window. Rates are stored as
+'currency_change version=2
+
+One row per asset: its move against USD over the window. Rates are stored as
 units per 1 USD and inverted here, so a positive change_percent always means
 the asset got stronger. The start point is the last row before the window,
 falling back to the first row inside it. p_codes is required; a code with no

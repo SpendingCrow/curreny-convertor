@@ -62,6 +62,12 @@ class GeneralConfig(BaseModel):
     NEWS_WINDOW_DAYS: int = Field(default=7)
     # Seconds to wait on a single OpenAI call before giving up
     NEWS_OPENAI_TIMEOUT: int = Field(default=180)
+    # On startup, reapply sql_fucntion/currency_change.sql when the version
+    # deployed in the database is not the one the file declares. Alembic cannot
+    # do this — it tracks whether a revision ran, not what the database holds —
+    # so without it an edited function never reaches an existing database. Turn
+    # it off where the app's role has no DDL rights: it then only warns.
+    CURRENCY_FUNCTION_AUTO_APPLY: bool = Field(default=True)
 
     WRITE_FILE_ON_S3: int = Field(default=60)
     FETCH_API_DATA: int = Field(default=60)

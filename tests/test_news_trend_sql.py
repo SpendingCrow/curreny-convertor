@@ -104,7 +104,7 @@ def test_the_window_starts_before_the_window(sql):
 def test_the_function_does_not_label_the_trend(sql):
     """stronger/weaker/flat is performance.classify()'s job, in Python, where
     `unknown` can also be expressed. A label here would be a second opinion."""
-    body = sql[sql.index("CREATE OR REPLACE FUNCTION") :]
+    body = sql[sql.index("CREATE FUNCTION currency_change(") :]
     for label in (Trend.STRONGER, Trend.WEAKER, Trend.FLAT, Trend.UNKNOWN):
         assert f"'{label}'" not in body
 
@@ -123,7 +123,7 @@ def test_the_slope_is_still_returned_for_python_to_classify_with(sql):
 def test_usd_is_not_excluded(sql):
     """Its column is always 1.0, so it measures as a flat 0.00% like any other
     asset. Filtering it out here would make the dollar card unmeasurable."""
-    body = sql[sql.index("CREATE OR REPLACE FUNCTION") :]
+    body = sql[sql.index("CREATE FUNCTION currency_change(") :]
     assert "'USD'" not in body
 
 
@@ -186,7 +186,22 @@ def test_a_repeated_code_cannot_duplicate_a_row(sql):
     assert "SELECT DISTINCT unnest(p_codes)" in sql
 
 
+def test_the_function_is_dropped_before_it_is_created(sql):
+    """CREATE OR REPLACE cannot change a function's return type.
+
+    Postgres rejects it outright ("cannot change return type of existing
+    function"), so without the DROP this file fails against any database
+    holding an older set of result columns instead of updating it. Order
+    matters: the DROP has to come first.
+    """
+    drop_stmt = "DROP FUNCTION IF EXISTS currency_change(text[], timestamptz, timestamptz);"
+    assert drop_stmt in sql
+    assert sql.index(drop_stmt) < sql.index("CREATE FUNCTION currency_change(")
+    # A dependant should surface as an error, not be dropped along with it.
+    assert "CASCADE" not in drop_stmt
+
+
 def test_applying_the_file_twice_is_safe(sql):
     """It is deployed by hand as well as by Alembic, so it re-runs verbatim."""
-    assert "CREATE OR REPLACE FUNCTION currency_change(" in sql
+    assert "DROP FUNCTION IF EXISTS" in sql
     assert "CREATE INDEX IF NOT EXISTS" in sql

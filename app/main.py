@@ -10,6 +10,7 @@ from app.currency.routes import router as currency_router
 from app.history.routes import router as history_router
 from app.news.routes import router as news_router
 from app.news.service import latest_insight_date, run_generation_pass
+from app.news.sql_function import ensure_installed as ensure_currency_function
 from app.core.config import env_var
 from app.services.slack_service import send_slack_alert
 from app.utils.rate_limit import RateLimitMiddleware
@@ -32,6 +33,12 @@ app.include_router(news_router)
 
 @app.on_event("startup")
 async def start_background_tasks():
+
+    # Before anything reads rates: bring currency_change() up to the version
+    # this code expects. A no-op when the database is already current, and it
+    # never raises — see app/news/sql_function.py for why Alembic cannot do it.
+    await ensure_currency_function()
+
     
     async def periodic_s3_upload():
         """First background task - S3 upload every minute"""
