@@ -162,9 +162,28 @@ on OpenAI.
 It runs **once a week**, on Monday at 06:00 UTC by default, because every card
 describes a 7-day window — a daily pass paid for ~13 OpenAI calls to re-explain
 the same week. Change the slot with `NEWS_INSIGHT_WEEKDAY` (0 = Monday … 6 =
-Sunday; `4` for Friday) and `NEWS_INSIGHT_HOUR_UTC`. If the service is down when
-the slot passes, the next start generates the missed week rather than waiting
-another seven days.
+Sunday; `4` for Friday) and `NEWS_INSIGHT_HOUR` (`NEWS_INSIGHT_HOUR_UTC` is the
+same setting under its original name). If the service is down when the slot
+passes, the next start generates the missed week rather than waiting another
+seven days.
+
+**Running on a local market clock.** Set `NEWS_INSIGHT_TIMEZONE` to an IANA zone
+name and the weekday and hour are read as wall-clock time there, so daylight
+saving is handled for you — the slot keeps its local time and the UTC moment it
+resolves to moves by an hour twice a year, instead of the other way round:
+
+```bash
+NEWS_INSIGHT_WEEKDAY=4                 # Friday
+NEWS_INSIGHT_HOUR=18                   # 18:00 local
+NEWS_INSIGHT_TIMEZONE=America/New_York # => 23:00 UTC in winter, 22:00 UTC in summer
+```
+
+Everything else stays UTC: the job, its logs and `insight_date`. The startup log
+line prints both clocks (`Fri 2026-12-11 23:00 UTC (Fri 18:00
+America/New_York)`), which is how you confirm the slot after a DST change. An
+unrecognised zone name stops the app at startup rather than quietly reverting to
+UTC. Leave `NEWS_INSIGHT_TIMEZONE` unset and the slot is plain UTC, exactly as
+before.
 
 **Coverage — phase one, 12 assets plus USD, all against USD:**
 
@@ -241,6 +260,12 @@ for the outcome.
 > `NEWS_INSIGHT_WEEKDAY=-1` to turn the in-process job off. Running both is safe
 > — already-generated cards are skipped — but pointless.
 
+A batch run **skips any asset that measured exactly 0.00% over the window** and
+reports them as `unchanged`: there is no move to explain, so the stored card is
+left alone instead of paying for a page about nothing. USD is exempt — it reads
+0.00% by definition, and its card compares the dollar against EUR, GBP, JPY and
+gold. Asking for a single `currency_code` always generates, flat or not.
+
 **Reading `change_percent`:**
 
 It is a plain 2-decimal number, already measured against USD. **Positive means the
@@ -264,8 +289,7 @@ UI should show no percentage at all rather than a zero.
   "title": "Euro Faces Pressure Against a Stronger US Dollar",
   "category": "Forex News",
   "sentiment": "Bearish",
-  "short_summary": "The euro slipped 0.42% against the dollar after the ECB signalled a slower path on rates [1].",
-  "long_summary": "Across the week ... [1][2]",
+  "summary": "<p>The euro slipped 0.42% against the dollar after the ECB signalled a slower path on rates [1].</p><p>Across the week ... [2]</p>",
   "change_percent": -0.42,
   "trend": "weaker",
   "start_date": "2026-11-12",
@@ -288,30 +312,35 @@ UI should show no percentage at all rather than a zero.
 }
 ```
 
-**On trust:** `sources` can legitimately be empty. Every article the model returns
-is validated before it is stored — links that are not `http(s)`, duplicates, and
-articles published more than 14 days before the cutoff (or after it) are dropped.
-If nothing survives, the card is saved without citations rather than with an
-invented link. Summaries are our own words; we never store a publisher's article
-body. When no reporting explains a move, the summary says so ("No clear driver
-was identified in the available reporting") instead of guessing.
+**`summary` is HTML:** three to five paragraphs, each wrapped in `<p>…</p>`, at
+most 300 words. That is the only markup it can contain — anything else the model
+returns is escaped into visible text before storage, so the field is safe to
+render directly. (Cards written before this change hold plain text in the same
+field and are rewritten by the next generation run for that asset.)
 
-**Citations:** summaries carry `[1]`-style markers that match `source_number`, and
+**On trust:** `sources` can legitimately be empty, and holds at most three
+articles. Every one the model returns is validated before it is stored — links
+that are not `http(s)`, duplicates, and articles published more than 14 days
+before the cutoff (or after it) are dropped. If nothing survives, the card is
+saved without citations rather than with an invented link. The summary is our own
+words; we never store a publisher's article body. When no reporting explains a
+move, the summary says so instead of guessing.
+
+**Citations:** the summary carries `[1]`-style markers that match `source_number`, and
 `sources` is returned in that order. A marker can point at a source that failed
 validation and was dropped — a dangling marker is preferable to renumbering text
 we did not write. `source_number` is `null` on insights generated before this
 existed; those fall back to insertion order.
 
-**What summaries never contain:** forecasts, price targets, trading advice,
-support/resistance levels, or a "what to watch next" section. A small move is not
-described as quiet trading, thin liquidity or a narrow range unless reporting
-says so — the prompt in `app/news/prompts.py` forbids filling the gap with
-"holiday trading" or "investors waiting".
+**What the summary never contains:** forecasts, trading advice or unnecessary
+price levels. A small move is not described as low volatility unless reporting
+says so — the prompt in `app/news/prompts.py` forbids inferring a quiet market
+from a small net change.
 
 **Categories:** `Forex News`, `Cryptocurrency News`, `Precious Metals News`,
 `Market Analysis`, `Economic News`, `Central Bank Updates`.
 
-**Window:** `days` controls the measured percentage. The written summaries are
+**Window:** `days` controls the measured percentage. The written summary is
 generated for `NEWS_WINDOW_DAYS` (7 by default) and the response reports that as
 `summary_window_days` — so if you request a different window, the numbers follow
 it while the text still describes the generated one.
@@ -376,7 +405,9 @@ OPENAI_API_KEY=sk-your_openai_key          # required for /news-history
 OPENAI_MODEL=gpt-5-nano                    # must support web search
 NEWS_WINDOW_DAYS=7                         # days each insight measures
 NEWS_INSIGHT_WEEKDAY=0                     # weekly slot: 0=Mon ... 6=Sun, -1 = job off
-NEWS_INSIGHT_HOUR_UTC=6                    # hour of that day, UTC
+NEWS_INSIGHT_HOUR=6                        # hour of that day, in NEWS_INSIGHT_TIMEZONE
+NEWS_INSIGHT_HOUR_UTC=6                    # the same setting's original name; set one, not both
+NEWS_INSIGHT_TIMEZONE=UTC                  # IANA zone for the slot, e.g. America/New_York
 NEWS_INSIGHT_INTERVAL=86400                # legacy; only 0 still means "job off"
 NEWS_OPENAI_TIMEOUT=180                    # seconds per OpenAI call (calls take 60-120s)
 

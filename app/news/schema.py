@@ -8,7 +8,7 @@ class NewsSourceOut(BaseModel):
         None,
         description=(
             "1-based citation number matching the [n] markers in the "
-            "summaries. Null on insights generated before the markers "
+            "summary. Null on insights generated before the markers "
             "existed. Sources are returned in this order."
         ),
     )
@@ -47,8 +47,16 @@ class NewsInsightOut(BaseModel):
             "fact."
         ),
     )
-    short_summary: str = Field(..., description="1-2 sentence card blurb")
-    long_summary: str = Field(..., description="Full write-up, our own words")
+    summary: str = Field(
+        ...,
+        description=(
+            "The card body: 3-5 paragraphs in our own words, each wrapped in "
+            "`<p>…</p>`. That is the only HTML it contains — everything else "
+            "the model returned was escaped before storage, so it is safe to "
+            "render as markup. Citations appear inline as `[1]`, `[2]`, "
+            "matching `sources[].source_number`."
+        ),
+    )
 
     change_percent: float | None = Field(
         None,
@@ -103,8 +111,9 @@ class NewsInsightOut(BaseModel):
     sources: list[NewsSourceOut] = Field(
         default_factory=list,
         description=(
-            "Articles backing the summary. Empty means no reporting survived "
-            "validation — we never invent a citation to fill the gap."
+            "Articles backing the summary, at most three. Empty means no "
+            "reporting survived validation — we never invent a citation to "
+            "fill the gap."
         ),
     )
 
@@ -167,6 +176,15 @@ class NewsRefreshResponse(BaseModel):
     created: int | None = Field(None, description="Insights generated this run")
     skipped: int | None = Field(
         None, description="Currencies that already had today's card"
+    )
+    unchanged: list[str] | None = Field(
+        None,
+        description=(
+            "Assets that measured exactly 0.00% over the window and were not "
+            "sent to OpenAI: there is no move to explain, so the stored card "
+            "stays as it is. USD is never listed here — it reads 0.00% by "
+            "definition and is generated as a dollar commentary card instead."
+        ),
     )
     failed: list[str] | None = Field(
         None, description="Currency codes that could not be generated"

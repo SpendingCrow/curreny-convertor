@@ -14,7 +14,14 @@ from app.news.sql_function import ensure_installed as ensure_currency_function
 from app.core.config import env_var
 from app.services.slack_service import send_slack_alert
 from app.utils.rate_limit import RateLimitMiddleware
-from app.utils.schedule import next_run_at, previous_run_at, seconds_until, weekday_name
+from app.utils.schedule import (
+    describe_slot,
+    next_run_at,
+    previous_run_at,
+    seconds_until,
+    weekday_name,
+    zone_name,
+)
 from sqlalchemy import select
 # Load the logging config
 logging.config.dictConfig(LOGGING_CONFIG)
@@ -104,10 +111,16 @@ async def start_background_tasks():
 
         Weekly rather than daily: every card describes a NEWS_WINDOW_DAYS
         window, so a daily pass spent ~13 OpenAI calls re-explaining the same
-        week. The slot is a fixed weekday and hour in UTC (NEWS_INSIGHT_WEEKDAY,
-        NEWS_INSIGHT_HOUR_UTC) rather than a sleep interval, because an interval
+        week. The slot is a fixed weekday and hour (NEWS_INSIGHT_WEEKDAY,
+        NEWS_INSIGHT_HOUR) rather than a sleep interval, because an interval
         loop restarts its clock on every deploy and would soon drift onto an
         arbitrary day.
+
+        The weekday and hour are wall-clock times in NEWS_INSIGHT_TIMEZONE
+        (UTC by default), so a slot pinned to a market's local close keeps that
+        local time through both daylight-saving changes; the UTC moment it
+        resolves to moves by an hour instead. Everything the loop handles and
+        logs is still UTC.
 
         Each currency is independent: one failure is logged and the rest carry
         on. Already-generated currencies are skipped, so a restart costs
@@ -119,7 +132,8 @@ async def start_background_tasks():
         deployment that already disabled the job stays disabled.
         """
         weekday = env_var.NEWS_INSIGHT_WEEKDAY
-        hour = env_var.NEWS_INSIGHT_HOUR_UTC
+        hour = env_var.news_slot_hour
+        tz = env_var.news_slot_timezone
 
         if weekday < 0 or env_var.NEWS_INSIGHT_INTERVAL == 0:
             logger.info(
@@ -152,13 +166,13 @@ async def start_background_tasks():
         try:
             async with async_session() as db:
                 last_generated = await latest_insight_date(db)
-            due_since = previous_run_at(datetime.now(timezone.utc), weekday, hour)
+            due_since = previous_run_at(datetime.now(timezone.utc), weekday, hour, tz)
             if last_generated is None or last_generated < due_since.date():
                 logger.info(
-                    "🗓️  Last news insight is from %s, but the %s %02d:00 UTC slot "
-                    "passed on %s — catching up now",
+                    "🗓️  Last news insight is from %s, but the %s %02d:00 %s slot "
+                    "passed at %s — catching up now",
                     last_generated or "never", weekday_name(weekday), hour,
-                    due_since.date(),
+                    zone_name(tz), describe_slot(due_since, tz),
                 )
                 await run_pass("catch-up")
         except Exception as e:
@@ -166,12 +180,11 @@ async def start_background_tasks():
 
         while True:
             now = datetime.now(timezone.utc)
-            slot = next_run_at(now, weekday, hour)
+            slot = next_run_at(now, weekday, hour, tz)
             delay = seconds_until(slot, now)
             logger.info(
-                "🗓️  Next news generation: %s (%s, in %.1f hours)",
-                slot.strftime("%Y-%m-%d %H:%M UTC"), weekday_name(weekday),
-                delay / 3600,
+                "🗓️  Next news generation: %s (in %.1f hours)",
+                describe_slot(slot, tz), delay / 3600,
             )
             await asyncio.sleep(delay)
             await run_pass("weekly")

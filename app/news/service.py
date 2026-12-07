@@ -1,7 +1,7 @@
 """Generates, stores and serves the currency news insights.
 
 Split of responsibility:
-  - The *text* (title, summaries, sources) is generated once a week by the
+  - The *text* (title, summary, sources) is generated once a week by the
     background job and stored, so no user request ever waits on OpenAI.
   - The *numbers* are recomputed from `currency_rates` on every read, so a card
     always shows the latest measured move rather than a stale snapshot.
@@ -159,8 +159,7 @@ async def generate_and_store(
         title=draft.title,
         category=draft.category,
         sentiment=draft.sentiment,
-        short_summary=draft.short_summary,
-        long_summary=draft.long_summary,
+        summary=draft.summary,
     )
     insight.sources = [
         NewsSource(
@@ -186,17 +185,65 @@ async def generate_and_store(
     return insight, True
 
 
+async def _unchanged_assets(db: AsyncSession, days: int) -> set[str]:
+    """Assets that measured exactly 0.00% over the window — nothing to explain.
+
+    A card for a flat asset costs an OpenAI call and says nothing: there is no
+    move, so the model either pads or starts hunting for a driver that is not
+    there, which is the one thing the prompt spends most of its rules
+    forbidding. Skipping them is cheaper and more honest than generating and
+    then disbelieving the result.
+
+    Exactly 0.00 at the stored precision, not the `flat` trend label: `flat`
+    also covers real moves under the 0.10% threshold and moves that fight
+    their own slope, and those have something behind them worth explaining.
+
+    USD is never in this set. Its rate column is always 1.0, so it measures
+    0.00% by construction rather than by standing still, and its card is a
+    dollar commentary piece the prompt handles separately (SPECIAL CASES).
+    An asset with no usable data measures None, not 0.00, and is left to
+    `generate_and_store` to report as a failure.
+    """
+    window_start, window_end = _window(days)
+    subjects = [c for c in ALL_SUBJECTS if c != BASE_CURRENCY]
+    trends = await compute_trends(db, subjects, window_start, window_end)
+    return {
+        code for code, result in trends.items() if result.change_percent == 0.0
+    }
+
+
 async def run_generation_pass(db: AsyncSession, days: int | None = None) -> dict:
     """Generate an insight for every asset in ALL_SUBJECTS, USD included.
 
     One failure never stops the rest — each subject is independent. Called
     weekly by the background job and on demand by POST /news-history/refresh,
     so the name says what it does rather than how often it happens.
+
+    Assets that did not move at all are passed over (see `_unchanged_assets`).
+    That is a decision about the *batch*: asking for one asset by name through
+    POST /news-history/refresh?currency_code=… still generates, because an
+    explicit request is not the scheduler guessing what is worth paying for.
     """
     days = days or env_var.NEWS_WINDOW_DAYS
     created, skipped, failed = 0, 0, []
 
+    try:
+        unchanged = await _unchanged_assets(db, days)
+    except Exception as exc:
+        # The skip is an optimisation. If the measurement query fails, that is
+        # a problem for generate_and_store to report per asset — it is not a
+        # reason to generate nothing.
+        await db.rollback()
+        logger.warning("Could not measure which assets were flat: %s", exc)
+        unchanged = set()
+
     for code in ALL_SUBJECTS:
+        if code in unchanged:
+            logger.info(
+                "%s measured 0.00%% over the last %s days — no move to explain, "
+                "skipping the OpenAI call.", code, days,
+            )
+            continue
         try:
             _, generated = await generate_and_store(db, code, days=days)
             if generated:
@@ -208,7 +255,13 @@ async def run_generation_pass(db: AsyncSession, days: int | None = None) -> dict
             failed.append(code)
             logger.error("News insight failed for %s: %s", code, exc)
 
-    summary = {"created": created, "skipped": skipped, "failed": failed, "days": days}
+    summary = {
+        "created": created,
+        "skipped": skipped,
+        "unchanged": sorted(unchanged),
+        "failed": failed,
+        "days": days,
+    }
     logger.info("News generation run finished: %s", summary)
     return summary
 
@@ -274,8 +327,7 @@ def _to_out(
         title=insight.title,
         category=insight.category,
         sentiment=insight.sentiment,
-        short_summary=insight.short_summary,
-        long_summary=insight.long_summary,
+        summary=insight.summary,
         change_percent=result.change_percent,
         trend=result.trend,
         start_date=window_start.date(),

@@ -2,6 +2,8 @@ import os
 from pydantic import BaseModel, Field, model_validator
 from dotenv import load_dotenv
 
+from app.utils.schedule import resolve_timezone
+
 # Load environment variables
 load_dotenv()
 
@@ -44,15 +46,32 @@ class GeneralConfig(BaseModel):
     # describes a NEWS_WINDOW_DAYS window, so a daily pass paid for ~13 OpenAI
     # calls to re-explain the same week.
     #
-    # The slot is a weekday and an hour in UTC rather than an interval, because
-    # an interval loop restarts its clock on every deploy and would soon fire
-    # on an arbitrary day. 0 = Monday … 6 = Sunday; -1 disables the in-process
+    # The slot is a weekday and an hour rather than an interval, because an
+    # interval loop restarts its clock on every deploy and would soon fire on
+    # an arbitrary day. 0 = Monday … 6 = Sunday; -1 disables the in-process
     # job and leaves generation to an external cron hitting
-    # POST /news-history/refresh.
+    # POST /news-history/refresh. Both the weekday and the hour are read in
+    # NEWS_INSIGHT_TIMEZONE.
     NEWS_INSIGHT_WEEKDAY: int = Field(default=0, ge=-1, le=6)
-    # Hour of that day, UTC. 06:00 UTC puts the fresh card in place before the
+    # Hour of that day. 06:00 UTC puts the fresh card in place before the
     # European morning, after the Asian session has closed its week.
+    #
+    # Two names for one setting: NEWS_INSIGHT_HOUR_UTC is the original and
+    # still the default, NEWS_INSIGHT_HOUR is what to use once the slot is in
+    # a named zone, where "HOUR_UTC=18" would read as a lie. Setting both to
+    # different values is rejected rather than silently resolved.
     NEWS_INSIGHT_HOUR_UTC: int = Field(default=6, ge=0, le=23)
+    NEWS_INSIGHT_HOUR: int | None = Field(default=None, ge=0, le=23)
+    # The zone the weekday and hour above are wall-clock times in, as an IANA
+    # name ("America/New_York", "Europe/London"). UTC by default, which is the
+    # behaviour this setting replaced.
+    #
+    # A named zone exists for one reason: daylight saving moves twice a year.
+    # "Friday 18:00 New York" is 23:00 UTC in winter and 22:00 UTC in summer,
+    # and pinning the job to one of those means it runs an hour off — in a
+    # different trading session — for half the year, until someone remembers
+    # to edit it. The zone database does that edit for us.
+    NEWS_INSIGHT_TIMEZONE: str = Field(default="UTC")
     # Legacy: the job used to sleep this many seconds between runs, and the
     # schedule above replaced it. Still read as an off switch, so a deployment
     # that set it to 0 to hand generation to an external cron stays off after
@@ -87,6 +106,40 @@ class GeneralConfig(BaseModel):
     SLACK_WEBHOOK_URL: str | None = None
 
     # Interval for Jobs in minutes
+
+    @model_validator(mode="after")
+    def _validate_news_slot(self):
+        """Fail at import on a slot that cannot mean what it says.
+
+        Both of these are set once, in an environment nobody reads again, and
+        a wrong answer shows up only as "the news is a few hours late" weeks
+        later. Cheaper to refuse to start.
+        """
+        if (
+            self.NEWS_INSIGHT_HOUR is not None
+            and self.NEWS_INSIGHT_HOUR != self.NEWS_INSIGHT_HOUR_UTC
+            and "NEWS_INSIGHT_HOUR_UTC" in os.environ
+        ):
+            raise ValueError(
+                f"NEWS_INSIGHT_HOUR ({self.NEWS_INSIGHT_HOUR}) and "
+                f"NEWS_INSIGHT_HOUR_UTC ({self.NEWS_INSIGHT_HOUR_UTC}) are two "
+                "names for the same slot hour — set one of them, not both."
+            )
+        # Raises ValueError on a typo; see resolve_timezone().
+        resolve_timezone(self.NEWS_INSIGHT_TIMEZONE)
+        return self
+
+    @property
+    def news_slot_hour(self) -> int:
+        """The configured slot hour, under whichever of the two names was set."""
+        if self.NEWS_INSIGHT_HOUR is not None:
+            return self.NEWS_INSIGHT_HOUR
+        return self.NEWS_INSIGHT_HOUR_UTC
+
+    @property
+    def news_slot_timezone(self):
+        """NEWS_INSIGHT_TIMEZONE as a tzinfo (UTC unless it was set)."""
+        return resolve_timezone(self.NEWS_INSIGHT_TIMEZONE)
 
     @model_validator(mode="after")
     def _validate_rate_limits(self):

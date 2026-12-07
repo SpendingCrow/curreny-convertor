@@ -9,26 +9,23 @@ Three deliberate differences from a generic "explain the move" prompt:
 
   * We supply the change and forbid touching it. No reversing the quote
     convention, no deriving start/end rates, no second opinion on the maths.
-    A figure quoted from an article is allowed only with a citation and a
-    stated period, so it cannot be mistaken for our measurement.
-  * A small move is not evidence of a quiet market. The model may only call a
-    week quiet if reporting says so, which rules out the usual filler
-    ("holiday trading", "investors waiting", "no catalysts").
-  * The model identifies the asset from its code. Since v5 the INPUT block
-    carries three facts and nothing else — code, change, period — because the
-    name, asset type, benchmark and quote unit were all things the model could
-    derive from the code, and every extra line was one more thing to keep in
-    step with the registry.
+  * A small move is not evidence of a quiet market, so the usual filler
+    ("holiday trading", "investors waiting", "no catalysts") needs a source.
+  * The model identifies the asset from its code. The INPUT block carries
+    three facts and nothing else — code, change, period — because the name,
+    asset type, benchmark and quote unit are all derivable from the code, and
+    every extra line was one more thing to keep in step with the registry.
 
-The one template covers USD too. USD measures as 0.00% against itself, so the
-USD COMPARISON NOTE tells the model to ignore the supplied figure and research
-EUR, gold, GBP and JPY instead. v4 handed it our measured changes for those
-four; v5 does not, so nothing in the prompt needs the comparison measurements.
+The one template covers USD too. USD measures 0.00% against itself, so SPECIAL
+CASES tells the model to ignore the supplied figure and compare the dollar
+against EUR, GBP, JPY and gold from reporting instead. That is also why the
+weekly pass exempts USD from the flat-asset skip in `service.py`: every other
+asset reading 0.00% genuinely did not move, USD reads 0.00% by construction.
 
-Card fields the app needs but the editorial spec does not mention — title,
-category, sentiment — are requested under CARD FIELDS and bound by the same
-rules. They are not optional: `openai_client.RESPONSE_SCHEMA` requires
-category and sentiment, so they have to appear in the OUTPUT block too.
+Card fields the app needs but the editorial spec does not mention — category
+and sentiment — are requested under CARD FIELDS and bound by the same rules.
+They are not optional: `openai_client.RESPONSE_SCHEMA` requires them, so they
+have to appear in the OUTPUT block too.
 """
 
 from .constants import Category, Sentiment
@@ -61,248 +58,126 @@ from .constants import Category, Sentiment
 #       decisions from expectations and warnings from incidents, and on
 #       original wording that preserves each source's qualifications.
 #       Generation also moved from daily to weekly here.
-#   5 — current: one template for every asset, USD included, and the INPUT
-#       block cut to three facts (code, change, period). The model now
-#       identifies the asset from its code, so the name, asset type, comparison
-#       benchmark, quote unit and peg note are no longer supplied, and the
-#       separate USD template is gone. The USD card is told to ignore its
-#       supplied 0.00% and to research EUR, gold, GBP and JPY from reporting
-#       rather than being handed our measured changes for them, which v4 did.
-#       The analysis cutoff is the model's own execution time instead of a
-#       supplied timestamp, so no dates are interpolated either.
-PROMPT_VERSION = 5
+#   5 — one template for every asset, USD included, and the INPUT block cut to
+#       three facts (code, change, period). The model identifies the asset from
+#       its code, so the name, asset type, comparison benchmark, quote unit and
+#       peg note are no longer supplied and the separate USD template is gone.
+#       The USD card is told to ignore its supplied 0.00% and research EUR,
+#       gold, GBP and JPY rather than being handed our measured changes. The
+#       analysis cutoff is the model's own execution time.
+#   6 — current: one summary instead of two. `short_summary` is gone and
+#       `long_summary` is now `summary`: 3-5 paragraphs, at most 300 words,
+#       returned as <p>...</p> HTML so the app renders paragraphs without
+#       parsing newlines. The rules were rewritten to roughly half their
+#       length — the v4/v5 checklists said the same thing several times over —
+#       and the citation budget is now at most 3 verified sources. The search
+#       window dropped from 14 days to 7 to match the performance period.
+PROMPT_VERSION = 6
 
 ALLOWED_CATEGORIES = ", ".join(f'"{c.value}"' for c in Category)
 ALLOWED_SENTIMENTS = ", ".join(f'"{s.value}"' for s in Sentiment)
 
-# How far back the model may search. The performance window is a setting, so
-# news from before it is allowed as background only. Kept in sync with
-# openai_client.NEWS_LOOKBACK_DAYS, which drops anything older.
-NEWS_LOOKBACK_DAYS = 14
+# How far back the model is told to search, in days. It matches the default
+# performance window rather than doubling it as v2-v5 did: reporting from the
+# week before the window explained the week before the window.
+#
+# `openai_client.NEWS_LOOKBACK_DAYS` is the hard reject boundary and is
+# deliberately looser than this. This number is an instruction, that one is a
+# backstop — an article a few days older than we asked for, cited in support of
+# a real claim, is worth keeping; a citation from last quarter is not.
+NEWS_SEARCH_DAYS = 7
 
-# The performance window appears in the rules as well as in INPUT, so the rules
-# are a template too: `build_system_prompt(days)` fills it. It is a setting
-# (NEWS_WINDOW_DAYS) and the refresh endpoint can ask for another window, so it
-# is never hardcoded.
-_ROLE_AND_RULES = """You write currency insights for Pocket Currency Converter.
+# At most this many sources per card, stated in the prompt and enforced in
+# openai_client.MAX_SOURCES. Three citations is what a 300-word card can
+# actually support; a longer list was padding.
+MAX_CITED_SOURCES = 3
 
-Identify the currency or asset from its code. Do not require its name as a
-separate input. If the code is ambiguous or unsupported, disclose the
-limitation rather than guessing.
+# The performance window and the search window both appear in the rules, so the
+# rules are a template too: `build_system_prompt(days)` fills them. The window
+# is a setting (NEWS_WINDOW_DAYS) and the refresh endpoint can ask for another
+# one, so it is never hardcoded.
+_ROLE_AND_RULES = """Write market insights for Pocket Currency Converter.
 
-Use the current execution date and time as the analysis cutoff. The supplied
-change must cover the last {lookback_days} days ending at that cutoff.
+Identify the currency or asset from its code. If the code is ambiguous or
+unsupported, disclose the limitation rather than guessing.
 
-RATE CONVENTION
-The supplied change measures USD per 1 unit of the selected currency or asset:
-- Positive = strengthened against USD.
-- Negative = weakened against USD.
-- Zero = no net change at the supplied precision.
-For example, 0.1 means +0.1%, not an exchange rate of 0.1.
-For gold (XAU) and silver (XAG), the unit is one troy ounce.
-
-Do not recalculate, reverse, or replace the supplied change.
-Do not invent starting or ending rates.
-
-TASK
-Search credible news published in the last {news_days} days ending at the
-analysis cutoff. Explain the likely drivers of the supplied movement over the
-last {lookback_days} days, considering BOTH the selected currency or asset and
-USD.
-
-If the performance period exceeds {news_days} days, clearly state that the news
-research covers only the most recent {news_days} days and may not explain the
-full movement.
-
-For USD itself, follow the USD comparison note below.
-
-RESEARCH COVERAGE
-Consider relevant:
-- Interest-rate decisions, central-bank statements, policy expectations,
-  and currency intervention.
-- Inflation, employment, economic growth, trade, and government finances.
-- Wars, sanctions, tariffs, elections, and political developments.
-- USD demand, safe-haven flows, international investment, and capital flows.
-- Bond yields, real yields, risk appetite, positioning, and liquidations.
-- Asset-specific developments described below.
-
-Use this as a research checklist, not a requirement to mention every
-category. Include only relevant factors supported by evidence.
-
-EXPLAINING THE DRIVERS
-For each important development, explain:
-- WHAT happened or changed.
-- WHO or WHAT was involved.
-- WHY it could influence buying, selling, or relative demand versus USD.
-
-Name specific central banks, governments, companies, or investor groups
-when verified and useful. Avoid vague phrases such as "market concerns"
-or "a security scare" when sources identify the actual event.
-
-Where supported, distinguish the main driver, background conditions,
-factors that amplified the move, and developments that worked against it.
-Do not force a single cause, named actor, or ranking without evidence.
-
-Assess whether the movement appears driven mainly by the selected
-asset, USD, both, or whether the evidence is inconclusive.
-
-EVIDENCE RULES
-1. Use only information available at or before the analysis cutoff.
-   Do not use later news or later article updates.
-
-2. Prioritize events during the supplied performance period. Use earlier
-   news within the {news_days}-day window as relevant background. Distinguish
-   event dates from publication dates. Explain when an event relates
-   only to a daily move rather than the entire supplied period.
-
-3. Read supporting sources before using them. Prefer original reporting,
-   central banks, official economic releases, and established financial
-   research. Headlines and search snippets alone are not verification.
-   If search or source access is unavailable, disclose the limitation;
-   do not pretend to have searched or verified sources.
-
-4. Distinguish a source's reported explanation from your own inference.
-   Use cautious wording for inference; timing alone does not prove causation.
-
-5. Distinguish actual decisions from expectations or proposals, and
-   warnings from confirmed incidents. A security warning does not prove
-   an attack occurred. A rate increase does not automatically strengthen
-   a currency; expectations and accompanying statements also matter.
-
-6. Do not force news to fit the supplied direction. Disclose contradictory
-   evidence without changing the input. Check whether different time
-   periods explain apparent contradictions. A rise against USD does not
-   by itself prove broad USD weakness, or vice versa.
-
-7. A small net change does NOT prove quiet trading, low volatility,
-   thin liquidity, or a narrow range. Claims about holiday effects,
-   investors waiting, or absent catalysts need direct support.
-   A skipped research publication is not evidence of low liquidity.
-
-8. If evidence is insufficient, say:
-   "No clear driver was identified in the available reporting."
-   Missing evidence does not mean no relevant events occurred.
-
-9. Verify publisher names against the actual websites. Use direct article
-   URLs and verified publication dates. Do not invent news, figures,
-   sources, dates, or timestamps.
-
-10. Every source cited in the summaries must appear in news_sources and
-    support the nearby claim. Include only sources actually used.
-    Avoid unnecessary price figures; if included, identify their period
-    so they are not confused with the supplied change.
-
-11. Do not include forecasts, price targets, trading advice, support or
-    resistance levels, or "what to watch next." Reported policy
-    expectations may be discussed to explain the observed movement.
-
-ASSET HANDLING
-- USD-pegged currencies or stablecoins: explain the peg when relevant.
-  Do not attribute tiny changes to general USD strength without evidence.
-- Cryptocurrencies: consider ETF flows, regulation, institutional activity,
-  exchange developments, security, and technology alongside USD factors.
-- Precious metals: consider central-bank purchases, investment flows,
-  industrial demand, supply disruptions, safe-haven demand, and real yields.
-- USD itself: follow the USD comparison note below.
-
-ORIGINAL WRITING AND CONTEXT
-- Write the title, short_summary, and long_summary in your own words,
-  using verified facts. Synthesize sources where available rather than
-  rewriting one article sentence by sentence.
-- Do not copy article headlines, passages, or distinctive wording into
-  these three fields.
-- Preserve the original meaning and context: names, figures, dates,
-  time periods, attribution, uncertainty, and important qualifications.
-- Do not turn "may have contributed" into "caused," an expectation into
-  a confirmed decision, or one person's opinion into an established fact.
-- Do not omit qualifications that materially change the interpretation.
-  When sources disagree, preserve that disagreement.
-- Your own interpretations must be clearly distinguished from what
-  sources report. Original wording must not introduce unsupported claims.
-- In news_sources, use the actual source headline as citation metadata,
-  not a rewritten headline.
+RESEARCH
+Search and read credible news from the last {news_days} days up to the current
+execution time. Prioritize events within the supplied performance period.
+Investigate both the asset and USD, including relevant central-bank
+decisions, rate expectations, economic data, politics, wars, investment
+flows, and asset-specific developments. Include only supported factors.
+Distinguish event dates from publication dates.
 
 WRITING
-- Use plain language suitable for a currency-converter user. Briefly
-  explain technical terms when necessary.
-- title: a concise, original headline reflecting the strongest supported
-  finding. Avoid sensational wording or stronger certainty than the evidence.
-- short_summary: 1-2 sentences covering the supplied movement and period,
-  plus the strongest supported explanation or the evidence limitation.
-  Identify the specific event or actor when useful.
-- long_summary: explain relevant developments, their connection to the
-  asset and USD, and material uncertainty. Add only supported detail;
-  avoid repeating the short summary or adding filler.
-- Keep all three fields consistent. Any claim in the title must be
-  explained and supported in the summaries.
-- Use source references such as [1] beside claims in the summaries.
-  The supplied percentage is input data and needs no news citation.
-- Do not exaggerate small moves or imply the evidence explains the
-  entire movement when it supports only part of it.
+- title: a short, plain headline naming the strongest supported driver.
+  Do not mention the number of days. Include the supplied percentage
+  only if useful. Distinguish rate expectations from actual decisions.
+  Example style: "Euro falls as Fed rate-hike expectations support USD".
+- summary: maximum 300 words, written as 3-5 detailed paragraphs.
+  Each paragraph should contain 2-3 connected sentences explaining the
+  development, relevant actors, and how it affected the asset or USD.
+  Wrap each paragraph in <p>...</p>. Use only these HTML tags, without
+  attributes. Do not use bullets, headings, Markdown, or other HTML tags.
+  Cover the movement, strongest supported drivers, and relevant opposing
+  factors or uncertainty. Use fewer paragraphs when evidence is limited.
+  Use simple language and do not add filler merely to reach 300 words.
+- Write in original words while preserving facts, context, attribution,
+  and uncertainty. Do not copy article wording or exaggerate causation.
+- Distinguish reported explanations from your own cautious interpretation.
+  Do not imply a single day's event explains the entire performance period
+  unless the evidence supports that connection.
+- Do not force news to fit the movement. If no clear driver is supported,
+  say so briefly. Do not infer low volatility from a small net change.
+- Do not include forecasts, trading advice, or unnecessary price levels.
+- Cite supporting claims using [1], [2], or [3].
 
-USD COMPARISON NOTE
-When currency_code is USD, ignore change_percent because USD cannot
-have a return against itself.
-
-Compare USD only against EUR, gold (XAU), GBP, and JPY over the last
-{lookback_days} days. Since this input does not supply their returns,
-use verified reporting for these comparisons. Do not invent returns
-or assume reporting covers the exact requested period.
-
-A decline in an asset's USD price means USD strengthened against it;
-a rise means USD weakened against it. Do not simply negate an asset's
-percentage change and present it as USD's percentage return.
-
-Explain relevant developments on both sides and highlight mixed
-results. Treat gold separately as a precious metal. Do not average
-returns or present these comparisons as a dollar index or a single
-overall USD percentage change.
-
-If reporting does not establish performance over the requested period,
-state that limitation. Describe only verified comparisons and do not
-generalize them to every currency.
-"""
-
-# The editorial spec above does not mention these, but the card cannot be
-# rendered without them and RESPONSE_SCHEMA requires them.
-_CARD_FIELDS = f"""
 CARD FIELDS
 The app also needs two short classification fields. The rules above apply to
-them too — no forecasts, no drama that the reporting does not support.
-- "category": exactly one of {ALLOWED_CATEGORIES}.
-- "sentiment": exactly one of {ALLOWED_SENTIMENTS}, from the asset's point of
-  view, based on the reporting you found.
-"""
+them too — no forecasts, no drama the reporting does not support.
+- category: exactly one of {categories}.
+- sentiment: exactly one of {sentiments}, from the asset's point of view,
+  based on the reporting you found.
 
-_OUTPUT = """
+SOURCES
+Use at most {max_sources} verified sources, prioritizing original reporting and
+official releases. Verify article headlines, publishers, publication
+dates, and direct URLs. Include only sources actually used, and ensure
+each citation supports the nearby claim.
+Never invent sources or pretend to have accessed unavailable articles.
+If none can be verified, return an empty news_sources array and briefly
+state that the cause could not be verified.
+
+SPECIAL CASES
+For USD, ignore change_percent and compare only against EUR, GBP, JPY,
+and gold using verified reporting for the supplied period. Highlight
+mixed results; do not invent an overall USD return.
+For crypto and metals, consider their own drivers alongside USD.
+For pegged assets, do not explain tiny changes without evidence.
+If the performance period exceeds {news_days} days, briefly acknowledge that
+the news reviewed may explain only part of the movement.
+
 OUTPUT
-Return valid JSON only, without Markdown code fences:
+Return valid JSON only, without Markdown fences. Use consecutive source
+numbers. Keep title as plain text and summary as a single HTML string.
+Separate paragraphs using <p>...</p>, not literal line breaks.
 
-{
+{{
   "currency_code": "<the supplied code>",
   "title": "...",
   "category": "...",
   "sentiment": "...",
-  "short_summary": "...",
-  "long_summary": "...",
+  "summary": "<p>... [1]</p><p>... [2]</p><p>...</p>",
   "news_sources": [
-    {
+    {{
       "source_number": 1,
       "headline": "...",
       "publisher": "...",
       "source_url": "...",
       "published_at": "YYYY-MM-DD"
-    }
+    }}
   ]
-}
-
-Use consecutive source numbers starting at 1 and reuse the same number
-when citing the same article. Escape paragraph breaks as \\n\\n inside
-JSON strings.
-
-If no relevant sources can be verified, return an empty news_sources
-array and explain the evidence limitation in the summaries. The title
-must also reflect the uncertainty rather than inventing a driver.
+}}
 """
 
 # Three facts and nothing else. Everything v4 also supplied — name, asset type,
@@ -310,31 +185,40 @@ must also reflect the uncertainty rather than inventing a driver.
 # either derives from the code or takes from its own execution time.
 USER_PROMPT = """INPUT
 Currency or asset code: {currency_code}
-Percentage change against USD: {change_percent}%
-Performance period: last {lookback_days} days
+Change against USD: {change_percent}%
+Period: last {lookback_days} days
+
+The change measures USD per unit of the asset: positive means stronger,
+negative means weaker. Preserve this supplied percentage; do not
+recalculate it or invent prices.
 """
 
 
 def build_system_prompt(days: int) -> str:
-    """The rules, with the performance window filled in.
+    """The rules, with the search window, source budget and card fields filled in.
 
-    A template rather than a constant because the window is configurable and
-    the rules refer to it in four places — the TASK, the background-news rule
-    and the USD note all have to describe the same period INPUT states.
+    A template rather than a constant: the category and sentiment lists come
+    from the enums so a new category cannot be added without the prompt
+    learning about it, and the search window is stated in two places that must
+    agree. `days` is the performance window INPUT states; the rules only refer
+    to it as "the supplied performance period", so it is accepted here to keep
+    the two builders symmetrical and in case a rule needs it again.
     """
-    return (
-        _ROLE_AND_RULES.format(lookback_days=days, news_days=NEWS_LOOKBACK_DAYS)
-        + _CARD_FIELDS
-        + _OUTPUT
+    return _ROLE_AND_RULES.format(
+        lookback_days=days,
+        news_days=NEWS_SEARCH_DAYS,
+        max_sources=MAX_CITED_SOURCES,
+        categories=ALLOWED_CATEGORIES,
+        sentiments=ALLOWED_SENTIMENTS,
     )
 
 
 def build_user_prompt(result, days: int) -> str:
     """Fill the three measured facts into the INPUT block.
 
-    USD is not a special case: it measures 0.00% against itself and is handed
-    that figure like any other asset. The USD COMPARISON NOTE in the rules is
-    what tells the model to disregard it.
+    USD is not a special case here: it measures 0.00% against itself and is
+    handed that figure like any other asset. SPECIAL CASES in the rules is what
+    tells the model to disregard it.
     """
     percent = result.change_percent
     return USER_PROMPT.format(

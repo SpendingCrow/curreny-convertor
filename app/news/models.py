@@ -40,8 +40,12 @@ class CurrencyInsight(Base):
     category = Column(String(50), nullable=False)
     sentiment = Column(String(20), nullable=False)
 
-    short_summary = Column(Text, nullable=False)
-    long_summary = Column(Text, nullable=False)
+    # The card's whole body: 3-5 paragraphs of HTML, each wrapped in <p>.
+    # One field since prompt v6 — the separate short_summary was a second
+    # version of the same paragraph that had to be kept consistent with it.
+    # `openai_client._clean_summary_html()` guarantees the markup before this
+    # is ever written.
+    summary = Column(Text, nullable=False)
 
     # Which revision of app/news/prompts.py wrote this row. For our own
     # tracking only: no query filters on it and no code branches on it, but it
@@ -61,7 +65,7 @@ class CurrencyInsight(Base):
         back_populates="insight",
         cascade="all, delete-orphan",
         passive_deletes=True,
-        # The summaries cite sources as [1], [2], so display order has to be
+        # The summary cites sources as [1], [2], so display order has to be
         # the model's own numbering, not the publication date.
         order_by="NewsSource.source_number.asc(), NewsSource.id.asc()",
         lazy="selectin",
@@ -90,7 +94,7 @@ class NewsSource(Base):
         index=True,
     )
 
-    # 1-based, matching the [n] markers in the insight's summaries. Nullable
+    # 1-based, matching the [n] markers in the insight's summary. Nullable
     # for rows written before the markers existed.
     source_number = Column(Integer, nullable=True)
 

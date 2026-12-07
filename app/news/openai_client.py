@@ -10,39 +10,50 @@ Three layers keep the output honest:
 If nothing survives validation we save the insight with zero sources. We never
 invent a link to make a card look complete.
 
-The summaries carry [1]-style markers, so source order matters: we keep the
+The summary carries [1]-style markers, so source order matters: we keep the
 model's own `source_number` ordering and store it, rather than re-sorting by
 date. A marker pointing at a source we dropped is left dangling — a wrong link
 is worse than a missing one.
+
+Since prompt v6 the summary is HTML — paragraphs wrapped in <p>, nothing else —
+because the app renders it directly. That makes it the one field here that
+reaches a browser as markup, so `_clean_summary_html()` escapes every tag but
+<p> instead of trusting the prompt to have been obeyed.
 """
 
 import asyncio
+import html
 import json
 import logging
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 from app.core.config import env_var
 
 from .constants import DEFAULT_CATEGORY, Category, Sentiment
-from .prompts import build_system_prompt, build_user_prompt
+from .prompts import MAX_CITED_SOURCES, build_system_prompt, build_user_prompt
 
 logger = logging.getLogger(__name__)
 
 MAX_ATTEMPTS = 3
 BACKOFF_SECONDS = (2, 8)
 
-# The prompt lets the model search 14 days back from the cutoff: the 7-day
-# performance window plus the week before it as background. Anything older is
-# not about this window and gets dropped. Kept in sync with
-# prompts.NEWS_LOOKBACK_DAYS.
+# The hard boundary for a citation: anything published more than this long
+# before the window is about something else and gets dropped.
+#
+# Deliberately looser than prompts.NEWS_SEARCH_DAYS (7), which is what the
+# model is *told* to search. The prompt is the instruction, this is the
+# backstop: an article a few days older than we asked for, cited in support of
+# a real claim, is worth keeping — one from last quarter is not.
 NEWS_LOOKBACK_DAYS = timedelta(days=14)
 
 # Published-after-the-cutoff tolerance. Publishers date articles in their own
 # timezone, so a few hours of overhang is normal; a day of it is not.
 PUBLISH_DATE_SLACK = timedelta(days=1)
 
-MAX_SOURCES = 6
+# Matches prompts.MAX_CITED_SOURCES, which asks for at most three.
+MAX_SOURCES = MAX_CITED_SOURCES
 
 _ALLOWED_CATEGORIES = {c.value for c in Category}
 _ALLOWED_SENTIMENTS = {s.value for s in Sentiment}
@@ -59,20 +70,25 @@ RESPONSE_SCHEMA = {
         "title": {"type": "string", "description": "News-style headline, 6-12 words"},
         "category": {"type": "string", "enum": sorted(_ALLOWED_CATEGORIES)},
         "sentiment": {"type": "string", "enum": sorted(_ALLOWED_SENTIMENTS)},
-        "short_summary": {"type": "string", "description": "1-2 sentences, max 40 words"},
-        "long_summary": {"type": "string", "description": "2-4 short paragraphs"},
+        "summary": {
+            "type": "string",
+            "description": (
+                "3-5 paragraphs, max 300 words, each wrapped in <p>...</p>. "
+                "No other HTML, no Markdown."
+            ),
+        },
         "news_sources": {
             "type": "array",
             "description": (
                 "Only articles actually retrieved via web search, and only "
-                "those actually cited in the summaries. May be empty."
+                "those actually cited in the summary. May be empty."
             ),
             "items": {
                 "type": "object",
                 "properties": {
                     "source_number": {
                         "type": "integer",
-                        "description": "1-based; matches the [n] markers in the summaries",
+                        "description": "1-based; matches the [n] markers in the summary",
                     },
                     "headline": {"type": "string"},
                     "publisher": {"type": "string"},
@@ -98,8 +114,7 @@ RESPONSE_SCHEMA = {
         "title",
         "category",
         "sentiment",
-        "short_summary",
-        "long_summary",
+        "summary",
         "news_sources",
     ],
     "additionalProperties": False,
@@ -124,8 +139,7 @@ class InsightDraft:
     title: str
     category: str
     sentiment: str
-    short_summary: str
-    long_summary: str
+    summary: str
     sources: list[SourceDraft] = field(default_factory=list)
     dropped_sources: int = 0
 
@@ -164,6 +178,46 @@ def _parse_published_at(raw) -> datetime | None:
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=timezone.utc)
     return parsed.astimezone(timezone.utc)
+
+
+# Paragraphs are the only markup the card renders. Everything else the model
+# might emit — a link, a <script>, an attribute on <p> — is escaped into
+# visible text rather than stripped: we show what it wrote, we just never let
+# it become markup.
+_OPEN_P = re.compile(r"<\s*p(?:\s[^>]*)?/?>", re.IGNORECASE)
+_CLOSE_P = re.compile(r"<\s*/\s*p\s*>", re.IGNORECASE)
+_OPEN_MARK = "\x00p\x00"
+_CLOSE_MARK = "\x00/p\x00"
+
+# The prompt asks for at most 300 words. A longer answer is still usable, so it
+# is logged rather than truncated — cutting a summary mid-sentence would be a
+# worse card than a wordy one.
+SUMMARY_WORD_BUDGET = 300
+
+
+def _clean_summary_html(raw) -> str:
+    """Normalise the model's summary into `<p>…</p>` paragraphs and nothing else.
+
+    Prompt v6 asks for HTML because the app renders the summary directly, which
+    makes this the one field that reaches a browser as markup. "Validate at the
+    boundary" therefore means assuming the prompt was ignored: <p> is restored,
+    every other tag is escaped, and paragraph breaks sent as blank lines are
+    turned into paragraphs so an older-style answer still renders.
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+
+    text = _OPEN_P.sub(_OPEN_MARK, raw.strip())
+    text = _CLOSE_P.sub(_CLOSE_MARK, text)
+    # Unescape first so an entity the model already escaped is not escaped
+    # twice and shown as "&amp;amp;".
+    text = html.escape(html.unescape(text), quote=False)
+
+    boundary = re.compile(
+        re.escape(_CLOSE_MARK) + "|" + re.escape(_OPEN_MARK) + r"|\n\s*\n"
+    )
+    paragraphs = [" ".join(part.split()) for part in boundary.split(text)]
+    return "".join(f"<p>{part}</p>" for part in paragraphs if part)
 
 
 def _validate_sources(
@@ -245,11 +299,21 @@ def _validate_payload(payload: dict, result, window_start, window_end) -> Insigh
         )
 
     title = (payload.get("title") or "").strip()
-    short_summary = (payload.get("short_summary") or "").strip()
-    long_summary = (payload.get("long_summary") or "").strip()
+    # `long_summary` is accepted as a fallback so a response from a model still
+    # answering the v5 shape is not thrown away; its short_summary is dropped.
+    summary = _clean_summary_html(
+        payload.get("summary") or payload.get("long_summary")
+    )
 
-    if not title or not short_summary or not long_summary:
+    if not title or not summary:
         raise InsightGenerationError("Model returned an empty title or summary.")
+
+    words = len(re.findall(r"\w+", summary))
+    if words > SUMMARY_WORD_BUDGET:
+        logger.info(
+            "%s: summary is %s words, over the %s-word budget; keeping it",
+            result.currency_code, words, SUMMARY_WORD_BUDGET,
+        )
 
     # Anything outside our allowed list falls back to the asset-type default
     # rather than creating a new category by accident.
@@ -276,8 +340,7 @@ def _validate_payload(payload: dict, result, window_start, window_end) -> Insigh
         title=title[:300],
         category=category,
         sentiment=sentiment,
-        short_summary=short_summary,
-        long_summary=long_summary,
+        summary=summary,
         sources=sources,
         dropped_sources=dropped,
     )
