@@ -1,7 +1,8 @@
-"""Two endpoints, split by what they cost.
+"""Three endpoints, split by what they cost.
 
-  GET  /news-history          — free, fast, reads the database. Public traffic.
-  POST /news-history/refresh  — paid, slow, calls OpenAI. Scheduler only.
+  GET  /news-history             — free, fast, reads the database. Public traffic.
+  GET  /news-history/currencies  — free, static. The assets we cover at all.
+  POST /news-history/refresh     — paid, slow, calls OpenAI. Scheduler only.
 
 The split is deliberate and not cosmetic: a GET must be safe to repeat, and a
 browser prefetch or CDN retry must never be able to spend money or overwrite a
@@ -24,10 +25,12 @@ from app.core.config import env_var
 from app.utils.database import async_session
 from app.utils.security import verify_api_key, verify_cron_key
 
-from .constants import ALL_SUBJECTS
+from .constants import ALL_ASSETS, ALL_SUBJECTS
 from .openai_client import InsightGenerationError
 from .prompts import PROMPT_VERSION
 from .schema import (
+    NewsCurrenciesResponse,
+    NewsCurrencyOut,
     NewsErrorDetail,
     NewsRefreshResponse,
     NewsResponse,
@@ -159,6 +162,44 @@ async def read_news(
     return await get_news(
         db, days=days, currency_code=currency_code, group_by=group_by
     )
+
+
+@router.get(
+    "/currencies",
+    response_model=NewsCurrenciesResponse,
+    status_code=200,
+    summary="The assets the news feature covers",
+    description=(
+        "The codes `GET /news-history` can return a card for, in feed order "
+        "(fiat, crypto, metals, USD). Nothing else has a card, and asking for "
+        "one returns 400.\n\n"
+        "Phase one covers a deliberately small set, not every currency in the "
+        "app: each card costs a live model call with web search, so we write "
+        "them only for the assets people actually follow. **Fetch this once, "
+        "cache it, and only ask for a card when the code is in it** — that way "
+        "a client never spends a request discovering that, say, PKR has no "
+        "news.\n\n"
+        "Static apart from deployments: it changes only when we start covering "
+        "a new asset, never from day to day, and it needs no database."
+    ),
+    responses={
+        200: {"model": NewsCurrenciesResponse},
+        401: {"model": NewsErrorDetail, "description": "Invalid API key"},
+        422: {"description": "X-API-Key header missing"},
+    },
+)
+async def read_news_currencies(_: str = Depends(verify_api_key)):
+    # Straight off the registry, so this can never disagree with what the
+    # generator writes or with what the read endpoint accepts.
+    currencies = [
+        NewsCurrencyOut(
+            currency_code=asset.code,
+            currency_name=asset.name,
+            asset_type=asset.asset_type.value,
+        )
+        for asset in ALL_ASSETS
+    ]
+    return NewsCurrenciesResponse(count=len(currencies), currencies=currencies)
 
 
 async def _run_batch_in_background(days: int) -> None:

@@ -127,6 +127,11 @@ TRACKED_CURRENCIES: tuple[str, ...] = tuple(a.code for a in ASSETS)
 # Everything the generation job writes an article for: the tracked set plus USD.
 ALL_SUBJECTS: tuple[str, ...] = TRACKED_CURRENCIES + (BASE_CURRENCY,)
 
+# The same subjects as Asset objects, in the same feed order. `GET
+# /news-history/currencies` is rendered straight from this, so the list the app
+# reads can never drift from the list the generator writes.
+ALL_ASSETS: tuple[Asset, ...] = ASSETS + (USD_ASSET,)
+
 _BY_CODE: dict[str, Asset] = {a.code: a for a in ASSETS}
 _BY_CODE[BASE_CURRENCY] = USD_ASSET
 

@@ -204,7 +204,7 @@ asset is a single line there — the tracked list, the supported-code check, the
 feed order and the generation job all derive from it — provided the code already
 has a column on `currency_rates`.
 
-**Two endpoints**, split by what they cost.
+**Three endpoints**, split by what they cost.
 
 #### 1. `GET /news-history` — reading (header: `X-API-Key`)
 
@@ -232,7 +232,36 @@ A single-currency request still returns a list, so the frontend reads
 `items[0]` and never needs a union type. It 404s if that currency has no card
 yet.
 
-#### 2. `POST /news-history/refresh` — generating (header: `X-Cron-Key`)
+#### 2. `GET /news-history/currencies` — what we cover (header: `X-API-Key`)
+
+Free and static: the codes a card can exist for, in feed order. It reads no
+database and changes only when we start covering a new asset, so a client
+fetches it once and caches it.
+
+```bash
+curl -H "X-API-Key: $API_KEY" "http://localhost:8000/news-history/currencies"
+```
+
+```json
+{
+  "count": 13,
+  "currencies": [
+    { "currency_code": "EUR", "currency_name": "Euro", "asset_type": "fiat" },
+    { "currency_code": "USD", "currency_name": "US Dollar", "asset_type": "fiat" }
+  ]
+}
+```
+
+**Ask for a card only when the code is in this list.** Phase one covers a
+deliberately small set, not every currency an app shows: each card costs a live
+model call with web search. A code outside the list returns 400, so a client
+that skips this step spends a request discovering that, say, PKR has no news —
+and the mobile app uses it to decide whether to show the card at all.
+
+Rendered straight off the `ASSETS` registry, so it can never disagree with what
+the generator writes or what `GET /news-history` accepts.
+
+#### 3. `POST /news-history/refresh` — generating (header: `X-Cron-Key`)
 
 **Scheduler only.** This is the only endpoint that calls OpenAI, so it costs
 money and takes 60–120 seconds per currency.

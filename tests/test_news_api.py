@@ -7,13 +7,21 @@ Two things matter here and are easy to regress:
      unconfigured cron key disables the endpoint rather than opening it.
 """
 
+import asyncio
 from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
 
 from app.core.config import env_var
-from app.news.constants import Category
+from app.news.constants import (
+    ALL_SUBJECTS,
+    BASE_CURRENCY,
+    AssetType,
+    Category,
+    is_supported,
+)
+from app.news.routes import read_news_currencies
 from app.news.schema import NewsFeedGroup, NewsInsightOut
 from app.news.service import (
     ALLOWED_GROUP_BY,
@@ -165,3 +173,55 @@ def test_grouping_preserves_every_card():
     regrouped = [i.currency_code for g in groups for i in g.items]
     assert sorted(regrouped) == sorted(c.currency_code for c in cards)
     assert isinstance(groups[0], NewsFeedGroup)
+
+
+# --------------------------------------------------------------------------
+# The covered-assets list — GET /news-history/currencies
+# --------------------------------------------------------------------------
+# A client caches this list and asks for a card only when a code is in it, so
+# the list and the read endpoint must agree. If they drift, the app either
+# misses cards we do have or spends 400s on cards we never write.
+
+
+def test_currency_list_is_exactly_the_generated_subjects_in_feed_order():
+    response = asyncio.run(read_news_currencies(_="public-api-key"))
+    assert [c.currency_code for c in response.currencies] == list(ALL_SUBJECTS)
+    assert response.count == len(ALL_SUBJECTS)
+
+
+def test_every_listed_currency_is_accepted_by_the_read_endpoint():
+    """The contract the app relies on: in the list means askable."""
+    response = asyncio.run(read_news_currencies(_="public-api-key"))
+    for currency in response.currencies:
+        assert is_supported(currency.currency_code), currency.currency_code
+
+
+def test_currency_list_names_and_types_are_filled_in():
+    response = asyncio.run(read_news_currencies(_="public-api-key"))
+    for currency in response.currencies:
+        assert currency.currency_name
+        assert currency.asset_type in {t.value for t in AssetType}
+
+
+def test_usd_is_listed_last_as_the_base_currency():
+    """It has no percentage of its own, so it is appended after the tracked set."""
+    response = asyncio.run(read_news_currencies(_="public-api-key"))
+    assert response.currencies[-1].currency_code == BASE_CURRENCY
+
+
+def test_currency_list_is_guarded_by_the_public_key_not_the_cron_key():
+    """Reading what we cover must not need the key that can spend money."""
+    assert _currencies_route().dependant.dependencies, "endpoint has no guard"
+    guards = {
+        dependency.call for dependency in _currencies_route().dependant.dependencies
+    }
+    assert verify_api_key in guards
+    assert verify_cron_key not in guards
+
+
+def _currencies_route():
+    from app.news.routes import router
+
+    routes = [r for r in router.routes if r.path.endswith("/currencies")]
+    assert len(routes) == 1, "expected exactly one /currencies route"
+    return routes[0]

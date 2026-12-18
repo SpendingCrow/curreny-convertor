@@ -118,6 +118,32 @@ class NewsInsightOut(BaseModel):
     )
 
 
+class NewsCurrencyOut(BaseModel):
+    """One asset the news feature covers."""
+
+    currency_code: str = Field(..., description="Asset code, e.g. EUR, BTC, XAU")
+    currency_name: str = Field(..., description="Display name, e.g. Euro")
+    asset_type: str = Field(..., description="fiat, crypto, or metal")
+
+
+class NewsCurrenciesResponse(BaseModel):
+    """The assets `GET /news-history` can return a card for.
+
+    Read this once and keep it: the list only changes when we start covering a
+    new asset. Anything not in it has no card and never will until then, so a
+    client should not ask for one.
+    """
+
+    count: int = Field(..., description="How many assets are covered")
+    currencies: list[NewsCurrencyOut] = Field(
+        default_factory=list,
+        description=(
+            "Covered assets in feed order: fiat, then crypto, then metals, "
+            "then USD — the same order `GET /news-history` returns cards in."
+        ),
+    )
+
+
 class NewsFeedGroup(BaseModel):
     category: str = Field(..., description="Feed category heading")
     items: list[NewsInsightOut] = Field(default_factory=list)
